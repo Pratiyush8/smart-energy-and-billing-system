@@ -1,20 +1,21 @@
 'use client'
 import { useState, useEffect, useMemo } from 'react'
-import GPIO_CONFIG from './gpio'
-import NumericKeypad from '../app/Numerickeypad '
+import GPIO_CONFIG from '../app/lib/gpio'
+import NumericKeypad from '../app/components/Numerickeypad '
 import {
   calculateFromRupees,
   formatRupee,
   RATE_PER_UNIT,
   TAX_PERCENT,
   KWH_PER_PERCENT,
-} from './RateConfig'
+} from '../app/lib/RateConfig'
 import './globals.css'
 
 // ─────────────────────────────────────────────────────────────
 //  Types
 // ─────────────────────────────────────────────────────────────
 type ConnectionStatus = 'connecting' | 'connected' | 'error'
+type Direction = 'B1_TO_B2' | 'B2_TO_B1'
 
 interface BatteryStatusResponse {
   battery1:        number
@@ -41,6 +42,15 @@ export default function Home() {
   const [error,            setError]            = useState<string>('')
   const [gpioEnabled,      setGpioEnabled]      = useState<boolean>(GPIO_CONFIG.enabled)
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('connecting')
+
+  // ── Direction state ─────────────────────────────────────
+  const [direction, setDirection] = useState<Direction>('B1_TO_B2')
+
+  // ── Derived helpers ──────────────────────────────────────
+  const isB1Source    = direction === 'B1_TO_B2'
+  const sourceBattery = isB1Source ? battery1 : battery2
+  const sourceName    = isB1Source ? 'Battery 1' : 'Battery 2'
+  const receiverName  = isB1Source ? 'Battery 2' : 'Battery 1'
 
   // ── Single input: how many ₹ does the user want to transfer ─
   const [rupeeInput, setRupeeInput] = useState<string>('')
@@ -71,28 +81,33 @@ export default function Home() {
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── BILLING CALCULATION ──────────────────────────────────
-  //   ₹ entered  ÷  ₹6/unit  =  kWh units
-  //   kWh units  ÷  0.05 kWh/%  =  charge % to transfer
   const bill = useMemo(() => {
     const rupees = parseFloat(rupeeInput) || 0
     return calculateFromRupees(rupees)
   }, [rupeeInput])
 
+  // ── Toggle direction ─────────────────────────────────────
+  const handleToggleDirection = (): void => {
+    if (isTransferring) return
+    setDirection(prev => prev === 'B1_TO_B2' ? 'B2_TO_B1' : 'B1_TO_B2')
+    setRupeeInput('')
+    setError('')
+    setMessage('')
+  }
 
   // ── Start Transfer ───────────────────────────────────────
   const handleDrawerTransfer = async (val: string): Promise<void> => {
     const rupees = parseFloat(val) || 0
     const result = calculateFromRupees(rupees)
 
-    // Validate before calling API
     if (rupees <= 0) {
       setError('Please enter an amount greater than ₹0')
       setTimeout(() => setError(''), 3000)
       setKeypadOpen(false)
       return
     }
-    if (battery1 < result.chargePercent) {
-      setError(`Battery 1 needs ${result.chargePercent}% — only ${battery1}% available`)
+    if (sourceBattery < result.chargePercent) {
+      setError(`${sourceName} needs ${result.chargePercent}% — only ${sourceBattery}% available`)
       setTimeout(() => setError(''), 3000)
       setKeypadOpen(false)
       return
@@ -105,11 +120,14 @@ export default function Home() {
       const res = await fetch(`${api.baseUrl}${api.endpoints.transfer}`, {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ amount: result.chargePercent }),
+        body:    JSON.stringify({ amount: result.chargePercent, direction }),
       })
       const data: TransferResponse = await res.json()
       if (data.success) {
-        setMessage(data.message ?? `Transferred ${result.units} kWh (${result.chargePercent}%)`)
+        setMessage(
+          data.message ??
+          `Transferred ${result.units} kWh (${result.chargePercent}%) from ${sourceName} → ${receiverName}`
+        )
         setTimeout(() => setMessage(''), 4000)
       } else {
         setError(data.message ?? 'Transfer failed')
@@ -183,10 +201,13 @@ export default function Home() {
         <div className="battery-section">
           <div className="battery-display">
 
+            {/* Battery 1 */}
             <div className="battery-card">
               <div className="battery-header">
                 <h2>Battery 1</h2>
-                <span className="battery-role source">Source</span>
+                <span className={`battery-role ${isB1Source ? 'source' : 'receiver'}`}>
+                  {isB1Source ? 'Source' : 'Receiver'}
+                </span>
               </div>
               <div className="battery-visual">
                 <div className="battery-container-outer">
@@ -212,10 +233,11 @@ export default function Home() {
               </div>
             </div>
 
+            {/* Transfer Arrow + Direction Toggle */}
             <div className="transfer-animation">
-              <div className={`transfer-arrow ${isTransferring ? 'active' : ''}`}>
+              <div className={`transfer-arrow ${isTransferring ? 'active' : ''} ${direction === 'B2_TO_B1' ? 'reverse' : ''}`}>
                 <div className="arrow-track" />
-                <div className="arrow-head">→</div>
+                <div className="arrow-head">{isB1Source ? '→' : '←'}</div>
                 <div className="arrow-track" />
               </div>
               {isTransferring && (
@@ -226,12 +248,28 @@ export default function Home() {
               <div className="transfer-label">
                 {isTransferring ? `Transferring ${bill.chargePercent}%` : 'Ready'}
               </div>
+
+              {/* Direction Toggle Button */}
+              <button
+                className={`direction-toggle-btn ${isTransferring ? 'disabled' : ''}`}
+                onClick={handleToggleDirection}
+                disabled={isTransferring}
+                title="Swap transfer direction"
+              >
+                <span className="dir-icon">⇄</span>
+                <span className="dir-label">
+                  {isB1Source ? 'B1 → B2' : 'B2 → B1'}
+                </span>
+              </button>
             </div>
 
+            {/* Battery 2 */}
             <div className="battery-card">
               <div className="battery-header">
                 <h2>Battery 2</h2>
-                <span className="battery-role receiver">Receiver</span>
+                <span className={`battery-role ${isB1Source ? 'receiver' : 'source'}`}>
+                  {isB1Source ? 'Receiver' : 'Source'}
+                </span>
               </div>
               <div className="battery-visual">
                 <div className="battery-container-outer">
@@ -263,6 +301,13 @@ export default function Home() {
         {/* ── Billing Panel ── */}
         <div className="rupee-panel">
           <h3>💰 Enter Amount to Transfer</h3>
+
+          {/* Direction indicator */}
+          <div className="direction-indicator">
+            <span className="dir-source">{sourceName}</span>
+            <span className="dir-arrow">⟶</span>
+            <span className="dir-receiver">{receiverName}</span>
+          </div>
 
           {/* Big tap-to-open amount field */}
           <div
@@ -324,10 +369,10 @@ export default function Home() {
           </div>
           {message && <div className="alert alert-success"><span className="alert-icon">✓</span>{message}</div>}
           {error   && <div className="alert alert-error"><span className="alert-icon">⚠</span>{error}</div>}
-          {battery1 < bill.chargePercent && parseFloat(rupeeInput) > 0 && !isTransferring && (
+          {sourceBattery < bill.chargePercent && parseFloat(rupeeInput) > 0 && !isTransferring && (
             <div className="alert alert-warning">
               <span className="alert-icon">⚠️</span>
-              Battery 1 needs {bill.chargePercent}% — only {battery1}% available
+              {sourceName} needs {bill.chargePercent}% — only {sourceBattery}% available
             </div>
           )}
         </div>
@@ -339,6 +384,36 @@ export default function Home() {
       </footer>
 
       <style>{`
+        /* ── Direction indicator ── */
+        .direction-indicator {
+          display: flex; align-items: center; gap: 10px;
+          background: #0a1628; border: 1px solid #1a2a45;
+          border-radius: 10px; padding: 10px 16px;
+          margin-bottom: 12px; font-size: 0.9rem;
+        }
+        .dir-source   { color: #f5b840; font-weight: 700; }
+        .dir-arrow    { color: #16a97a; font-size: 1.2rem; flex: 1; text-align: center; }
+        .dir-receiver { color: #16c98f; font-weight: 700; }
+
+        /* ── Direction toggle button (in transfer arrow area) ── */
+        .direction-toggle-btn {
+          margin-top: 10px;
+          display: flex; align-items: center; gap: 6px;
+          background: #0f1520; border: 1.5px solid #2a3a55;
+          border-radius: 20px; padding: 7px 14px;
+          cursor: pointer; color: #a0c0e0;
+          font-size: 0.8rem; font-weight: 600;
+          transition: all 0.18s ease;
+          white-space: nowrap;
+        }
+        .direction-toggle-btn:hover:not(.disabled) {
+          border-color: #16a97a; color: #16c98f;
+          box-shadow: 0 0 0 3px #16a97a22;
+        }
+        .direction-toggle-btn.disabled { opacity: 0.4; cursor: not-allowed; }
+        .dir-icon  { font-size: 1.1rem; }
+        .dir-label { font-family: monospace; letter-spacing: 0.03em; }
+
         /* ── Big amount input box ── */
         .amount-input-box {
           cursor: pointer; user-select: none;
