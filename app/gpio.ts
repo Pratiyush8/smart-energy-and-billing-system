@@ -1,33 +1,32 @@
 /**
- * gpio.ts
+ * gpio.ts (DAB VERSION)
  * ════════════════════════════════════════════
- * GPIO Configuration — update ONLY this file
- * to change pins, API URLs, or transfer limits.
+ * Updated for DAB (Dual Active Bridge) control
  * ════════════════════════════════════════════
  */
 
 export interface GpioPins {
   battery1_read:    number
   battery2_read:    number
-  transfer_enable:  number
-  transfer_pwm:     number
+  pwm_primary:      number   // Primary bridge PWM
+  pwm_secondary:    number   // Secondary bridge PWM
   status_led:       number
   fault_led:        number
 }
 
-export interface TransferConfig {
-  maxAmount:    number   // max % per transfer
-  minAmount:    number   // min % per transfer
-  stepSize:     number   // default slider step
-  durationMs:   number   // animation duration
-  pwmFrequency: number   // Hz
+export interface DABConfig {
+  maxPower:      number   // %
+  minPower:      number   // %
+  stepSize:      number
+  maxPhaseShift: number   // degrees (usually 90)
+  pwmFrequency:  number   // Hz
 }
 
 export interface AdcConfig {
-  resolution:  number   // bit depth (e.g. 12 → 0–4095)
-  voltageRef:  number   // volts
-  batteryMaxV: number   // voltage = 100 %
-  batteryMinV: number   // voltage = 0 %
+  resolution:  number
+  voltageRef:  number
+  batteryMaxV: number
+  batteryMinV: number
 }
 
 export interface PollingConfig {
@@ -37,43 +36,46 @@ export interface PollingConfig {
 export interface ApiConfig {
   baseUrl: string
   endpoints: {
-    status:   string
-    transfer: string
-    reset:    string
+    status: string
+    start:  string
+    stop:   string
+    reset:  string
   }
 }
 
 export interface GpioConfig {
   enabled:  boolean
   pins:     GpioPins
-  transfer: TransferConfig
+  dab:      DABConfig
   adc:      AdcConfig
   polling:  PollingConfig
   api:      ApiConfig
 }
 
-// ─────────────────────────────────────────────────────────────
-//  Edit values below — types will catch mistakes at build time
-// ─────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────
+// ✅ DAB CONFIGURATION
+// ─────────────────────────────────────────────
 const GPIO_CONFIG: GpioConfig = {
-  // Set to true when running on real hardware (e.g. Raspberry Pi)
-  enabled: false,
+  enabled: false, // set true on Raspberry Pi / hardware
 
   pins: {
-    battery1_read:   17,
-    battery2_read:   27,
-    transfer_enable: 22,
-    transfer_pwm:    18,
-    status_led:      24,
-    fault_led:       25,
+    battery1_read: 17,
+    battery2_read: 27,
+
+    // PWM outputs (for DAB bridges)
+    pwm_primary:   18,
+    pwm_secondary: 19,
+
+    status_led: 24,
+    fault_led:  25,
   },
 
-  transfer: {
-    maxAmount:    50,
-    minAmount:     1,
-    stepSize:      5,
-    durationMs: 3000,
-    pwmFrequency: 1000,
+  dab: {
+    maxPower:      100,
+    minPower:        1,
+    stepSize:        5,
+    maxPhaseShift:  90,   // DAB limit
+    pwmFrequency: 20000,  // 20 kHz (matches your C2000 code)
   },
 
   adc: {
@@ -90,9 +92,10 @@ const GPIO_CONFIG: GpioConfig = {
   api: {
     baseUrl: 'http://localhost:5000',
     endpoints: {
-      status:   '/api/battery/status',
-      transfer: '/api/battery/transfer',
-      reset:    '/api/battery/reset',
+      status: '/api/status',
+      start:  '/api/dab/start',
+      stop:   '/api/dab/stop',
+      reset:  '/api/reset',
     },
   },
 }
