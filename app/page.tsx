@@ -2,6 +2,7 @@
 import { useState, useEffect, useMemo } from 'react'
 import GPIO_CONFIG from '../app/lib/gpio'
 import NumericKeypad from '../app/components/Numerickeypad '
+import CashfreePayment from '../app/components/CashfreePayment'
 import {
   calculateFromRupees,
   formatRupee,
@@ -18,10 +19,16 @@ type ConnectionStatus = 'connecting' | 'connected' | 'error'
 type Direction = 'B1_TO_B2' | 'B2_TO_B1'
 
 interface BatteryStatusResponse {
-  battery1:        number
-  battery2:        number
-  is_transferring: boolean
-  gpio_enabled:    boolean
+  battery1:           number
+  battery2:           number
+  soc1:               number
+  soc2:               number
+  soh1:               number
+  soh2:               number
+  is_transferring:    boolean
+  gpio_enabled:       boolean
+  transfer_amount:    number
+  transfer_direction: Direction
 }
 
 interface TransferResponse {
@@ -37,7 +44,10 @@ export default function Home() {
 
   const [battery1,         setBattery1]         = useState<number>(80)
   const [battery2,         setBattery2]         = useState<number>(20)
+  const [soh1,             setSoh1]             = useState<number>(100)
+  const [soh2,             setSoh2]             = useState<number>(100)
   const [isTransferring,   setIsTransferring]   = useState<boolean>(false)
+  const [activeTransfer,   setActiveTransfer]   = useState<{ amount: number; direction: Direction } | null>(null)
   const [message,          setMessage]          = useState<string>('')
   const [error,            setError]            = useState<string>('')
   const [gpioEnabled,      setGpioEnabled]      = useState<boolean>(GPIO_CONFIG.enabled)
@@ -52,9 +62,21 @@ export default function Home() {
   const sourceName    = isB1Source ? 'Battery 1' : 'Battery 2'
   const receiverName  = isB1Source ? 'Battery 2' : 'Battery 1'
 
+  // While a transfer is actually running, reflect the backend's real
+  // direction — `direction` is just the form for the *next* transfer, and
+  // resets to its default on remount (e.g. after the Cashfree checkout
+  // redirect takes the page away and back).
+  const displayDirection = isTransferring && activeTransfer ? activeTransfer.direction : direction
+  const displayIsB1Source = displayDirection === 'B1_TO_B2'
+
   // ── Single input: how many ₹ does the user want to transfer ─
   const [rupeeInput, setRupeeInput] = useState<string>('')
   const [keypadOpen, setKeypadOpen] = useState<boolean>(false)
+
+  // ── Cashfree payment state ───────────────────────────────
+  const [paymentSessionId, setPaymentSessionId] = useState<string>('')
+  const [paymentOpen,      setPaymentOpen]      = useState<boolean>(false)
+  const [creatingOrder,    setCreatingOrder]    = useState<boolean>(false)
 
   // ── Poll battery status ──────────────────────────────────
   useEffect(() => {
@@ -65,7 +87,14 @@ export default function Home() {
           const data: BatteryStatusResponse = await res.json()
           setBattery1(data.battery1)
           setBattery2(data.battery2)
+          setSoh1(data.soh1)
+          setSoh2(data.soh2)
           setIsTransferring(data.is_transferring)
+          setActiveTransfer(
+            data.is_transferring
+              ? { amount: data.transfer_amount, direction: data.transfer_direction }
+              : null
+          )
           setGpioEnabled(data.gpio_enabled)
           setConnectionStatus('connected')
         } else {
@@ -86,6 +115,8 @@ export default function Home() {
     return calculateFromRupees(rupees)
   }, [rupeeInput])
 
+  const displayPercent = isTransferring && activeTransfer ? activeTransfer.amount : bill.chargePercent
+
   // ── Toggle direction ─────────────────────────────────────
   const handleToggleDirection = (): void => {
     if (isTransferring) return
@@ -95,7 +126,7 @@ export default function Home() {
     setMessage('')
   }
 
-  // ── Start Transfer ───────────────────────────────────────
+  // ── Start Transfer: create a Cashfree order, then open checkout ──
   const handleDrawerTransfer = async (val: string): Promise<void> => {
     const rupees = parseFloat(val) || 0
     const result = calculateFromRupees(rupees)
@@ -116,27 +147,46 @@ export default function Home() {
     setRupeeInput(val)
     setKeypadOpen(false)
     setError(''); setMessage('')
+    setCreatingOrder(true)
     try {
-      const res = await fetch(`${api.baseUrl}${api.endpoints.transfer}`, {
+      const res = await fetch('/api/cashfree/create-order', {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ amount: result.chargePercent, direction }),
+        body: JSON.stringify({
+          amount: result.total,
+          direction,
+          chargePercent: result.chargePercent,
+        }),
       })
-      const data: TransferResponse = await res.json()
-      if (data.success) {
-        setMessage(
-          data.message ??
-          `Transferred ${result.units} kWh (${result.chargePercent}%) from ${sourceName} → ${receiverName}`
-        )
-        setTimeout(() => setMessage(''), 4000)
+      const data = await res.json()
+      if (data.success && data.payment_session_id) {
+        setPaymentSessionId(data.payment_session_id)
+        setPaymentOpen(true)
       } else {
-        setError(data.message ?? 'Transfer failed')
-        setTimeout(() => setError(''), 3000)
+        setError(data.error ?? 'Failed to start payment')
+        setTimeout(() => setError(''), 4000)
       }
     } catch {
-      setError('Failed to connect to battery system')
+      setError('Failed to reach payment gateway')
       setTimeout(() => setError(''), 3000)
+    } finally {
+      setCreatingOrder(false)
     }
+  }
+
+  // ── Payment callbacks ─────────────────────────────────────
+  // Cashfree checkout redirects the whole page to RETURN_URL on completion
+  // (redirectTarget: '_self'), so these mostly cover pre-redirect failures
+  // (e.g. SDK failing to load).
+  const handlePaymentSuccess = (): void => {
+    setPaymentOpen(false)
+  }
+
+  const handlePaymentFailure = (err: unknown): void => {
+    setPaymentOpen(false)
+    const msg = err instanceof Error ? err.message : (err as { message?: string })?.message
+    setError(msg ?? 'Payment failed. Please try again.')
+    setTimeout(() => setError(''), 4000)
   }
 
   // ── Reset ────────────────────────────────────────────────
@@ -169,11 +219,18 @@ export default function Home() {
         <NumericKeypad
           value={rupeeInput}
           label="Enter Amount (₹)"
-          isTransferring={isTransferring}
+          isTransferring={isTransferring || creatingOrder}
           onTransfer={handleDrawerTransfer}
           onClose={() => setKeypadOpen(false)}
         />
       )}
+
+      <CashfreePayment
+        isOpen={paymentOpen}
+        paymentSessionId={paymentSessionId}
+        onSuccess={handlePaymentSuccess}
+        onFailure={handlePaymentFailure}
+      />
 
       {/* Header */}
       <header className="header">
@@ -205,8 +262,8 @@ export default function Home() {
             <div className="battery-card">
               <div className="battery-header">
                 <h2>Battery 1</h2>
-                <span className={`battery-role ${isB1Source ? 'source' : 'receiver'}`}>
-                  {isB1Source ? 'Source' : 'Receiver'}
+                <span className={`battery-role ${displayIsB1Source ? 'source' : 'receiver'}`}>
+                  {displayIsB1Source ? 'Source' : 'Receiver'}
                 </span>
               </div>
               <div className="battery-visual">
@@ -222,6 +279,14 @@ export default function Home() {
                 </div>
                 <div className="battery-info">
                   <div className="info-item">
+                    <span className="info-label">SOC</span>
+                    <span className="info-value">{battery1}%</span>
+                  </div>
+                  <div className="info-item">
+                    <span className="info-label">SOH</span>
+                    <span className="info-value">{soh1}%</span>
+                  </div>
+                  <div className="info-item">
                     <span className="info-label">Voltage</span>
                     <span className="info-value">{(battery1*0.12).toFixed(1)}V</span>
                   </div>
@@ -235,9 +300,9 @@ export default function Home() {
 
             {/* Transfer Arrow + Direction Toggle */}
             <div className="transfer-animation">
-              <div className={`transfer-arrow ${isTransferring ? 'active' : ''} ${direction === 'B2_TO_B1' ? 'reverse' : ''}`}>
+              <div className={`transfer-arrow ${isTransferring ? 'active' : ''} ${displayDirection === 'B2_TO_B1' ? 'reverse' : ''}`}>
                 <div className="arrow-track" />
-                <div className="arrow-head">{isB1Source ? '→' : '←'}</div>
+                <div className="arrow-head">{displayIsB1Source ? '→' : '←'}</div>
                 <div className="arrow-track" />
               </div>
               {isTransferring && (
@@ -246,7 +311,7 @@ export default function Home() {
                 </div>
               )}
               <div className="transfer-label">
-                {isTransferring ? `Transferring ${bill.chargePercent}%` : 'Ready'}
+                {isTransferring ? `Transferring ${displayPercent}%` : 'Ready'}
               </div>
 
               {/* Direction Toggle Button */}
@@ -267,8 +332,8 @@ export default function Home() {
             <div className="battery-card">
               <div className="battery-header">
                 <h2>Battery 2</h2>
-                <span className={`battery-role ${isB1Source ? 'receiver' : 'source'}`}>
-                  {isB1Source ? 'Receiver' : 'Source'}
+                <span className={`battery-role ${displayIsB1Source ? 'receiver' : 'source'}`}>
+                  {displayIsB1Source ? 'Receiver' : 'Source'}
                 </span>
               </div>
               <div className="battery-visual">
@@ -283,6 +348,14 @@ export default function Home() {
                   <div className="battery-terminal" />
                 </div>
                 <div className="battery-info">
+                  <div className="info-item">
+                    <span className="info-label">SOC</span>
+                    <span className="info-value">{battery2}%</span>
+                  </div>
+                  <div className="info-item">
+                    <span className="info-label">SOH</span>
+                    <span className="info-value">{soh2}%</span>
+                  </div>
                   <div className="info-item">
                     <span className="info-label">Voltage</span>
                     <span className="info-value">{(battery2*0.12).toFixed(1)}V</span>
@@ -311,16 +384,18 @@ export default function Home() {
 
           {/* Big tap-to-open amount field */}
           <div
-            className={`amount-input-box ${isTransferring ? 'disabled' : ''}`}
-            onClick={() => !isTransferring && setKeypadOpen(true)}
+            className={`amount-input-box ${isTransferring || creatingOrder || paymentOpen ? 'disabled' : ''}`}
+            onClick={() => !isTransferring && !creatingOrder && !paymentOpen && setKeypadOpen(true)}
             role="button" tabIndex={0}
-            onKeyDown={(e) => e.key === 'Enter' && !isTransferring && setKeypadOpen(true)}
+            onKeyDown={(e) => e.key === 'Enter' && !isTransferring && !creatingOrder && !paymentOpen && setKeypadOpen(true)}
           >
             <span className="amount-symbol">₹</span>
             <span className="amount-value">
               {rupeeInput || <span className="amount-placeholder">0.00</span>}
             </span>
-            <span className="amount-tap-hint">tap to enter</span>
+            <span className="amount-tap-hint">
+              {creatingOrder ? 'starting payment…' : 'tap to enter'}
+            </span>
           </div>
 
           {/* Live calculated result */}

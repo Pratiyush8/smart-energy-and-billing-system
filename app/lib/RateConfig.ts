@@ -18,7 +18,7 @@
 export const KWH_PER_PERCENT: number = 0.05   // 1% charge = 0.05 kWh
 
 /** Flat rate per kWh unit in ₹ */
-export const RATE_PER_UNIT: number = 6        // ₹ 6 per unit
+export const RATE_PER_UNIT: number = 5        // ₹ 6 per unit
 
 /** Tax % on energy cost (0 = no tax) */
 export const TAX_PERCENT: number = 0          // e.g. 18 for 18% GST
